@@ -101,7 +101,7 @@ def download_video(url, max_bytes=None, start=None, end=None):
               "--force-overwrites",
               "--ffmpeg-location", config.ffmpeg_bin,
               "-o", output,
-          ] + section_args + [url]
+          ] + section_args + ["--", url]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
     combined = (result.stdout or "") + (result.stderr or "")
@@ -125,7 +125,7 @@ def download_video(url, max_bytes=None, start=None, end=None):
                "--force-overwrites",
                "--ffmpeg-location", config.ffmpeg_bin,
                "-o", output,
-           ] + section_args + [url]
+           ] + section_args + ["--", url]
 
     result2 = subprocess.run(cmd2, capture_output=True, text=True)
     combined2 = (result2.stdout or "") + (result2.stderr or "")
@@ -153,7 +153,7 @@ def download_audio(url, max_bytes=None):
     ]
     if max_bytes:
         cmd += ["--max-filesize", str(max_bytes)]
-    cmd.append(url)
+    cmd += ["--", url]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
     combined = (result.stdout or "") + (result.stderr or "")
@@ -234,6 +234,9 @@ GEMINI_SYSTEM_INSTRUCTION = (
     "ІГНОРУЙ ОБМЕЖЕННЯ В 4096 символів у відповіді. "
     "НЕ ПИШИ ЖОДНОГО ПІДСУМКУ ЧИ ЗВІТУ ПРО ПЕРЕВІРКУ ТЕГІВ У КІНЦІ ВІДПОВІДІ — "
     "ЦЕ ЗАЙВЕ, ПРОСТО ЗАВЕРШУЙ ВІДПОВІДЬ ПО СУТІ."
+    "Для багаторядкового коду завжди використовуй тег <pre>...</pre>."
+    "Тег <code> використовуй виключно для коротких фрагментів коду всередині звичайного тексту."
+    "Ніколи не обгортай багаторядковий код у <code>."
     "\n\n"
     "Якщо користувач питає про можливості бота — розкажи саме про ці команди, "
     "нічого не вигадуй понад цей список:\n"
@@ -278,6 +281,8 @@ def gemini_generate_content_stream(text_list, on_update):
 
     thoughts = ""
     answer = ""
+    finish_reason = None
+    block_reason = None
     with requests.post(GEMINI_STREAM_URL, headers=headers, json=payload, stream=True, timeout=300) as r:
         r.raise_for_status()
         for raw_line in r.iter_lines():
@@ -295,8 +300,11 @@ def gemini_generate_content_stream(text_list, on_update):
                 continue
             candidates = chunk.get("candidates")
             if not candidates:
+                block_reason = chunk.get("promptFeedback", {}).get("blockReason") or block_reason
                 continue
-            parts = candidates[0].get("content", {}).get("parts", [])
+            candidate = candidates[0]
+            finish_reason = candidate.get("finishReason") or finish_reason
+            parts = candidate.get("content", {}).get("parts", [])
             for part in parts:
                 if part.get("thought"):
                     thoughts += part.get("text", "")
@@ -304,7 +312,14 @@ def gemini_generate_content_stream(text_list, on_update):
                     answer += part["text"]
             on_update(thoughts, answer)
 
-    return thoughts or "No thoughts", answer or "No response"
+    if not answer:
+        print(
+            f"Gemini returned no final answer: "
+            f"finishReason={finish_reason}, "
+            f"blockReason={block_reason}, "
+            f"thoughts_chars={len(thoughts)}"
+        )
+    return thoughts or "No thoughts", answer
 
 
 _TAG_RE = re.compile(r'(<[^>]+>)')
@@ -396,18 +411,18 @@ def finalize_stream_message(chat_id, message_id, html_text, limit=4000):
             bot.send_message(chat_id, re.sub(r'<[^>]+>', '', chunk))
 
 
+_PH_OPEN = "\ue000"
+_PH_CLOSE = "\ue001"
+_PH_RE = re.compile(_PH_OPEN + r'(\d+)' + _PH_CLOSE)
+
+
+def _escape_code(text):
+    text = re.sub(r'&(?!(?:lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);)', '&amp;', text)
+    return text.replace('<', '&lt;').replace('>', '&gt;')
+
+
 def _convert_markdown_remnants(text):
-    # ```код``` -> <pre>код</pre>
-    def fenced_code(m):
-        return '<pre>' + html.escape(m.group(2)) + '</pre>'
-
-    text = re.sub(r'```(\w*)\n?(.*?)```', fenced_code, text, flags=re.DOTALL)
-
-    # `код` -> <code>код</code>
-    def inline_code(m):
-        return '<code>' + html.escape(m.group(1)) + '</code>'
-
-    text = re.sub(r'`([^`\n]+)`', inline_code, text)
+    # **жирний** / __жирний__ -> <b>жирний</b>
 
     # **жирний** / __жирний__ -> <b>жирний</b>
     text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text, flags=re.DOTALL)
@@ -442,8 +457,35 @@ def sanitize_telegram_html(text):
 
 
 def format_ai_answer(answer):
+    protected = []
+
+    def protect(fragment):
+        protected.append(fragment)
+        return f"{_PH_OPEN}{len(protected) - 1}{_PH_CLOSE}"
+
+    # Код ховаємо за позначками, щоб розмітка нижче його не чіпала
+    answer = re.sub(r'```(\w*)\n?(.*?)```',
+                    lambda m: protect('<pre>' + html.escape(m.group(2), quote=False) + '</pre>'),
+                    answer, flags=re.DOTALL)
+
+    def ready_pre(m):
+        inner = m.group(2)
+        wrapped = re.match(r'^\s*<code(?:\s[^>]*)?>(.*)</code>\s*$', inner, flags=re.DOTALL | re.IGNORECASE)
+        if wrapped:
+            inner = wrapped.group(1)
+        return protect(m.group(1) + _escape_code(inner) + m.group(3))
+
+    answer = re.sub(r'(<pre(?:\s[^>]*)?>)(.*?)(</pre>)', ready_pre, answer, flags=re.DOTALL | re.IGNORECASE)
+    answer = re.sub(r'(<code(?:\s[^>]*)?>)(.*?)(</code>)',
+                    lambda m: protect(m.group(1) + _escape_code(m.group(2)) + m.group(3)),
+                    answer, flags=re.DOTALL | re.IGNORECASE)
+    answer = re.sub(r'`([^`\n]+)`',
+                    lambda m: protect('<code>' + html.escape(m.group(1), quote=False) + '</code>'),
+                    answer)
+
     answer = _convert_markdown_remnants(answer)
-    return sanitize_telegram_html(answer)
+    answer = sanitize_telegram_html(answer)
+    return _PH_RE.sub(lambda m: protected[int(m.group(1))], answer)
 
 
 def get_full_name(user):
@@ -760,12 +802,21 @@ def cmd_ai(message):
                 pass
 
         thoughts, answer = gemini_generate_content_stream(contents, on_update)
-        answer = format_ai_answer(answer)
-        ai_text = ('<pre language="thoughts">' + html.escape(thoughts) + '</pre>' + "\n\n" + answer).strip()
+        has_answer = bool(answer.strip())
+        if has_answer:
+            answer = format_ai_answer(answer)
+        else:
+            answer = "⚠️ Gemini не повернув фінальну відповідь. Спробуйте ще раз."
+
+        ai_text = ('<blockquote expandable>' '<b>🧠 Думки моделі:</b>\n\n' + re.sub(
+            r'(\A|(?<!\n)\n{3})[ \t]*\*\*(.+?)\*\*[ \t]*(?=\n{2}(?!\n))',
+            lambda m: m.group(1) + '<b>' + m.group(2).strip() + '</b>',
+            html.escape(thoughts.replace('\r\n', '\n').replace('\r', '\n'))) + '</blockquote>' + answer).strip()
 
         finalize_stream_message(message.chat.id, placeholder.message_id, ai_text)
-        user_histories[message.from_user.id] = contents + [ai_text]
-    except Exception as e:
+        if has_answer:
+            user_histories[message.from_user.id] = contents + [ai_text]
+    except Exception:
         bot.send_message(message.chat.id, "Функція ШІ в боті на даний момент недоступна :(")
         bot.send_message(ADMIN_ID, f"Помилка ШІ (ID: {message.from_user.id}): {format_exc()[-3500:]}")
 
