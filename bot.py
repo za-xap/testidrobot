@@ -592,163 +592,182 @@ def cmd_h(message):
     bot.send_message(message.chat.id, f"Admin has {i} hours in the last game")
 
 
-@bot.message_handler(content_types=['text'])
-def get_text_messages(message, start=None, end=None):
-    try:
-        if message.text in ("/hit", "!hit", "/hit@testidrobot") and message.chat.type != "private":
-            try:
-                sender = message.from_user
-                sender_name = get_full_name(sender)
+@bot.message_handler(func=lambda m: m.text in ("/hit", "!hit", "/hit@testidrobot"))
+@safe
+def cmd_hit(message):
+    reply = message.reply_to_message
+    if message.chat.type == "private" or reply is None or reply.from_user is None:
+        return
 
-                target = message.reply_to_message.from_user
-                target_name = get_full_name(target)
+    sender = message.from_user
+    sender_name = get_full_name(sender)
 
-                sender_link = f'<a href="tg://user?id={sender.id}">{html.escape(sender_name)}</a>'
-                target_link = f'<a href="tg://user?id={target.id}">{html.escape(target_name)}</a>'
+    target = reply.from_user
+    target_name = get_full_name(target)
 
-                if sender.id == target.id:
-                    text = f"{sender_link} дав ляпаса самому собі"
-                else:
-                    text = f"{sender_link} дав ляпаса {target_link}"
+    sender_link = f'<a href="tg://user?id={sender.id}">{html.escape(sender_name)}</a>'
+    target_link = f'<a href="tg://user?id={target.id}">{html.escape(target_name)}</a>'
 
-                add_hit(message.chat.id, sender.id, sender_name)
-                bot.send_message(message.chat.id, text, parse_mode="HTML")
-            except AttributeError:
-                pass
-        elif message.text in ("/top", "!top", "!топ") and message.chat.type != "private":
-            top = get_top(message.chat.id, 10)
-            my_message = '<b>Топ юзерів:</b>\n'
-            for n, (user_id, user_name, hits) in enumerate(top, start=1):
-                my_message += (f'{n}. <a href="tg://user?id={user_id}">{html.escape(user_name)}</a>'
-                               f' — <i>{hits}</i>\n')
-            bot.send_message(message.chat.id, my_message, parse_mode="HTML")
-        elif message.text.startswith("/yt") or (
-                message.chat.type == "private"
-                and not message.text.startswith("/")
-                and (".com" in message.text or "youtu.be" in message.text)):
-            if not message.text.startswith("/yt"):
-                message.text = "/yt " + message.text
-            try:
-                wait_msg = bot.send_message(message.chat.id, "Зачекайте, будь ласка")
-                y = message.text.split()
-                url = str(y[1])
-                part = False
-                if str(y[1]) != str(y[-1]):
-                    start = str(y[2])
-                    end = str(y[3])
-                    part = True
+    if sender.id == target.id:
+        text = f"{sender_link} дав ляпаса самому собі"
+    else:
+        text = f"{sender_link} дав ляпаса {target_link}"
 
-                try:
-                    if part:
-                        video_path = download_video(url, start=start, end=end)
-                    else:
-                        video_path = download_video(url, max_bytes=52428800)
-                except FileTooLargeError:
-                    bot.send_message(message.chat.id, "Нажаль, відео важить більше 50 МБ (обмеження телеграму)")
-                    bot.delete_message(message.chat.id, wait_msg.message_id)
-                    return
-                except RuntimeError as e:
-                    bot.send_message(message.chat.id, "Не вдалося завантажити відео")
-                    bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
-                    bot.delete_message(message.chat.id, wait_msg.message_id)
-                    return
+    add_hit(message.chat.id, sender.id, sender_name)
+    bot.send_message(message.chat.id, text, parse_mode="HTML")
 
-                if os.path.getsize(video_path) < 52428800:
-                    duration, width, height = probe_video(video_path)
-                    thumb_path = video_path + "_thumb.jpg"
-                    has_thumb = generate_thumbnail(video_path, thumb_path)
 
-                    send_kwargs = {"supports_streaming": True}
-                    if duration:
-                        send_kwargs["duration"] = duration
-                    if width and height:
-                        send_kwargs["width"] = width
-                        send_kwargs["height"] = height
+@bot.message_handler(func=lambda m: m.text in ("!top", "!топ", "/top"))
+@safe
+def cmd_top(message):
+    if message.chat.type == "private":
+        return
+    top = get_top(message.chat.id, 10)
+    my_message = '<b>Топ юзерів:</b>\n'
+    for n, (user_id, user_name, hits) in enumerate(top, start=1):
+        my_message += (f'{n}. <a href="tg://user?id={user_id}">{html.escape(user_name)}</a>'
+                       f' — <i>{hits}</i>\n')
+    bot.send_message(message.chat.id, my_message, parse_mode="HTML")
 
-                    if has_thumb:
-                        with open(video_path, "rb") as vfile, open(thumb_path, "rb") as thumb:
-                            bot.send_video(message.chat.id, vfile, thumbnail=thumb, **send_kwargs)
-                    else:
-                        with open(video_path, "rb") as vfile:
-                            bot.send_video(message.chat.id, vfile, **send_kwargs)
 
-                    if os.path.exists(thumb_path):
-                        os.remove(thumb_path)
-                else:
-                    bot.send_message(message.chat.id, "Нажаль, відео важить більше 50 МБ (обмеження телеграму)")
-                os.remove(video_path)
-            except BaseException:
-                bot.send_message(message.chat.id,
-                                 "Введіть /yt <посилання на відео> [час старту *опціонально] [час кінця *опціонально]")
-            bot.delete_message(message.chat.id, wait_msg.message_id)
-        elif message.text.startswith("/ogg"):
-            try:
-                wait_msg = bot.send_message(message.chat.id, "Зачекайте, будь ласка")
-                y = message.text.split()
-                url = str(y[1])
-
-                try:
-                    audio_path = download_audio(url, max_bytes=21000000)
-                except FileTooLargeError:
-                    bot.send_message(message.chat.id, "Нажаль, аудіо важить більше 20 МБ (обмеження телеграму)")
-                    bot.delete_message(message.chat.id, wait_msg.message_id)
-                    return
-                except RuntimeError as e:
-                    bot.send_message(message.chat.id, "Не вдалося завантажити аудіо")
-                    bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
-                    bot.delete_message(message.chat.id, wait_msg.message_id)
-                    return
-
-                voicefile = open(audio_path, "rb")
-                bot.send_voice(message.chat.id, voicefile)
-                voicefile.close()
-                os.remove(audio_path)
-            except BaseException:
-                bot.send_message(message.chat.id, "Введіть /ogg [посилання на відео]")
-            bot.delete_message(message.chat.id, wait_msg.message_id)
-        else:
-            if message.from_user.id == message.chat.id:
-                try:
-                    history = user_histories.get(message.from_user.id, [])
-                    contents = history + [message.text.strip()]
-
-                    placeholder = bot.send_message(message.from_user.id, "💭 Думаю...")
-                    state = {"last_edit": 0.0, "last_text": ""}
-
-                    def on_update(thoughts, answer):
-                        now = time.time()
-                        if now - state["last_edit"] < 0.5:
-                            return
-                        preview = answer if answer else ("💭 " + thoughts)
-                        if not preview:
-                            return
-                        preview = preview[-3800:]
-                        if preview == state["last_text"]:
-                            return
-                        state["last_text"] = preview
-                        state["last_edit"] = now
-                        try:
-                            bot.edit_message_text(preview, message.chat.id, placeholder.message_id)
-                        except telebot.apihelper.ApiTelegramException:
-                            pass
-
-                    thoughts, answer = gemini_generate_content_stream(contents, on_update)
-                    answer = format_ai_answer(answer)
-                    ai_text = ('<pre language="thoughts">' + html.escape(thoughts) + '</pre>' + "\n\n" + answer).strip()
-
-                    finalize_stream_message(message.chat.id, placeholder.message_id, ai_text)
-                    user_histories[message.from_user.id] = contents + [ai_text]
-                except BaseException:
-                    bot.send_message(message.chat.id, "Функція ШІ в боті на даний момент недоступна :(")
-            else:
-                pass
-    except telebot.apihelper.ApiTelegramException:
-        pass
-    except BaseException:
+@bot.message_handler(func=lambda m: m.text.startswith("/yt") or (
+        m.chat.type == "private"
+        and not m.text.startswith("/")
+        and (".com" in m.text or "youtu.be" in m.text)))
+@safe
+def cmd_yt(message):
+    text = message.text
+    if not text.startswith("/yt"):
+        text = "/yt " + text
+    y = text.split()
+    if len(y) == 2:
+        url = y[1]
+        start = end = None
+        part = False
+    elif len(y) >= 4:
+        url, start, end = y[1], y[2], y[3]
+        part = True
+    else:
         bot.send_message(message.chat.id,
-                         "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
-                         "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK), parse_mode="HTML")
-        bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} Text: {message.text}\n{format_exc()}")
+                         "Введіть /yt <посилання на відео> [час старту *опціонально] [час кінця *опціонально]")
+        return
+
+    wait_msg = bot.send_message(message.chat.id, "Зачекайте, будь ласка")
+    video_path = None
+    thumb_path = None
+    try:
+        try:
+            if part:
+                video_path = download_video(url, start=start, end=end)
+            else:
+                video_path = download_video(url, max_bytes=52428800)
+        except FileTooLargeError:
+            bot.send_message(message.chat.id, "Нажаль, відео важить більше 50 МБ (обмеження телеграму)")
+            return
+        except RuntimeError as e:
+            bot.send_message(message.chat.id, "Не вдалося завантажити відео")
+            bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
+            return
+
+        if os.path.getsize(video_path) < 52428800:
+            duration, width, height = probe_video(video_path)
+            thumb_path = video_path + "_thumb.jpg"
+            has_thumb = generate_thumbnail(video_path, thumb_path)
+
+            send_kwargs = {"supports_streaming": True}
+            if duration:
+                send_kwargs["duration"] = duration
+            if width and height:
+                send_kwargs["width"] = width
+                send_kwargs["height"] = height
+
+            if has_thumb:
+                with open(video_path, "rb") as vfile, open(thumb_path, "rb") as thumb:
+                    bot.send_video(message.chat.id, vfile, thumbnail=thumb, **send_kwargs)
+            else:
+                with open(video_path, "rb") as vfile:
+                    bot.send_video(message.chat.id, vfile, **send_kwargs)
+        else:
+            bot.send_message(message.chat.id, "Нажаль, відео важить більше 50 МБ (обмеження телеграму)")
+    finally:
+        for path in (video_path, thumb_path):
+            if path and os.path.exists(path):
+                os.remove(path)
+        try:
+            bot.delete_message(message.chat.id, wait_msg.message_id)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+
+
+@bot.message_handler(func=lambda m: m.text.startswith("/ogg"))
+@safe
+def cmd_ogg(message):
+    y = message.text.split()
+    if len(y) < 2:
+        bot.send_message(message.chat.id, "Введіть /ogg [посилання на відео]")
+        return
+    url = y[1]
+
+    wait_msg = bot.send_message(message.chat.id, "Зачекайте, будь ласка")
+    audio_path = None
+    try:
+        try:
+            audio_path = download_audio(url, max_bytes=21000000)
+        except FileTooLargeError:
+            bot.send_message(message.chat.id, "Нажаль, аудіо важить більше 20 МБ (обмеження телеграму)")
+            return
+        except RuntimeError as e:
+            bot.send_message(message.chat.id, "Не вдалося завантажити аудіо")
+            bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
+            return
+
+        with open(audio_path, "rb") as voicefile:
+            bot.send_voice(message.chat.id, voicefile)
+    finally:
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
+        try:
+            bot.delete_message(message.chat.id, wait_msg.message_id)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+
+
+@bot.message_handler(content_types=['text'], func=lambda m: m.chat.type == "private")
+@safe
+def cmd_ai(message):
+    try:
+        history = user_histories.get(message.from_user.id, [])
+        contents = history + [message.text.strip()]
+
+        placeholder = bot.send_message(message.from_user.id, "💭 Думаю...")
+        state = {"last_edit": 0.0, "last_text": ""}
+
+        def on_update(thoughts, answer):
+            now = time.time()
+            if now - state["last_edit"] < 0.5:
+                return
+            preview = answer if answer else ("💭 " + thoughts)
+            if not preview:
+                return
+            preview = preview[-3800:]
+            if preview == state["last_text"]:
+                return
+            state["last_text"] = preview
+            state["last_edit"] = now
+            try:
+                bot.edit_message_text(preview, message.chat.id, placeholder.message_id)
+            except telebot.apihelper.ApiTelegramException:
+                pass
+
+        thoughts, answer = gemini_generate_content_stream(contents, on_update)
+        answer = format_ai_answer(answer)
+        ai_text = ('<pre language="thoughts">' + html.escape(thoughts) + '</pre>' + "\n\n" + answer).strip()
+
+        finalize_stream_message(message.chat.id, placeholder.message_id, ai_text)
+        user_histories[message.from_user.id] = contents + [ai_text]
+    except Exception as e:
+        bot.send_message(message.chat.id, "Функція ШІ в боті на даний момент недоступна :(")
+        bot.send_message(ADMIN_ID, f"Помилка ШІ (ID: {message.from_user.id}): {format_exc()[-3500:]}")
 
 
 @bot.message_handler(content_types=['location'])
