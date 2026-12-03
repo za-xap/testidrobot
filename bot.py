@@ -400,11 +400,13 @@ def _convert_markdown_remnants(text):
     # ```код``` -> <pre>код</pre>
     def fenced_code(m):
         return '<pre>' + html.escape(m.group(2)) + '</pre>'
+
     text = re.sub(r'```(\w*)\n?(.*?)```', fenced_code, text, flags=re.DOTALL)
 
     # `код` -> <code>код</code>
     def inline_code(m):
         return '<code>' + html.escape(m.group(1)) + '</code>'
+
     text = re.sub(r'`([^`\n]+)`', inline_code, text)
 
     # **жирний** / __жирний__ -> <b>жирний</b>
@@ -508,79 +510,118 @@ def cmd_id(message):
                      parse_mode="HTML")
 
 
+@bot.message_handler(func=lambda m: m.chat.type == "private" and m.text in (
+        "/start@testidrobot", "/start", "Привіт", "привіт"))
+@safe
+def cmd_start(message):
+    full_name = get_full_name(message.from_user)
+    bot.send_message(message.chat.id,
+                     "Привіт, {mention}!\nЯ <b>{1.first_name}</b>, подивись мої команди.".format(
+                         message.from_user, bot.get_me(),
+                         mention=f'<a href="tg://user?id={message.from_user.id}">{full_name}</a>'),
+                     parse_mode="HTML")
+    if not os.path.exists("first_message.log"):
+        open("first_message.log", "w", encoding="utf-8").close()
+    with open("first_message.log", encoding="utf-8") as file:
+        known = str(message.from_user.id) in file.read()
+    if not known:
+        with open("first_message.log", "a", encoding="utf-8") as userlogfile:
+            print(datetime.now().strftime("%d-%m-%Y %H:%M:%S"), "ID:", message.from_user.id, "username:",
+                  message.from_user.username, "Name:", full_name, file=userlogfile)
+
+
+@bot.message_handler(func=lambda m: m.text in ("/help", "!help", "/help@testidrobot"))
+@safe
+def cmd_help(message):
+    if message.chat.type != "private":
+        bot.send_message(message.chat.id,
+                         "Мої команди в чаті:\n"
+                         "!hit або /hit у відповідь іншому учаснику - дати ляпаса\n"
+                         "!top або /top - топ чату")
+    else:
+        bot.send_message(message.from_user.id, "Напиши привіт")
+
+
+@bot.message_handler(func=lambda m: m.text.startswith("/toadm"))
+@safe
+def cmd_toadm(message):
+    if not message.text.startswith("/toadm "):
+        bot.send_message(message.from_user.id, 'Введіть /toadm текст')
+    else:
+        x = message.text.split(' ', 1)
+        try:
+            bot.send_message(message.from_user.id, "Повідомлення відправлено адміну бота!")
+            bot.send_message(ADMIN_ID, "Повідомлення від {mention}:\n\n{msg}".format(
+                mention=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
+                        f'{message.from_user.last_name}</a>', msg=x[1]), parse_mode="HTML")
+            bot.forward_message(ADMIN_ID, message.from_user.id, message.message_id)
+        except Exception:
+            bot.send_message(message.from_user.id, 'Введіть /toadm текст')
+
+
+@bot.message_handler(func=lambda m: m.text.startswith("/touser") and m.from_user.id == ADMIN_ID)
+@safe
+def cmd_touser(message):
+    if not message.text.startswith("/touser "):
+        bot.send_message(message.from_user.id, 'Введіть /touser ID текст')
+    else:
+        x = message.text.split(' ', 2)
+        try:
+            iduser = int(x[1])
+            bot.send_message(iduser, "Повідомлення від адміна:\n\n{msg}".format(msg=x[2]), parse_mode="HTML")
+            bot.send_message(message.from_user.id, "Повідомлення відправлено юзеру!")
+        except Exception:
+            bot.send_message(message.from_user.id, 'Введіть /touser ID текст')
+
+
+@bot.message_handler(func=lambda m: m.text == "/whereadm")
+@safe
+def cmd_whereadm(message):
+    markup = types.ReplyKeyboardMarkup(one_time_keyboard=True)
+    button = types.KeyboardButton(text='Відправити розташування', request_location=True)
+    markup.add(button)
+    bot.send_message(message.from_user.id, 'Відправ своє розташування, та я скажу як далеко адмін!',
+                     reply_markup=markup)
+
+
+@bot.message_handler(func=lambda m: m.text in ("H", "h", "/h"))
+@safe
+def cmd_h(message):
+    url = 'https://steamcommunity.com/id/Za_XaP?xml=1'
+    i = BeautifulSoup(requests.get(url).content, "xml").find("hoursOnRecord").text.replace(",", "")
+    bot.send_message(message.chat.id, f"Admin has {i} hours in the last game")
+
+
 @bot.message_handler(content_types=['text'])
 def get_text_messages(message, start=None, end=None):
-    full_name = get_full_name(message.from_user)
     try:
-        if message.chat.type == "private" and (
-                message.text == "/start@testidrobot" or
-                message.text == "/start" or
-                message.text == "Привіт" or
-                message.text == "привіт"):
-            bot.send_message(message.chat.id,
-                             "Привіт, {mention}!\nЯ <b>{1.first_name}</b>, подивись мої команди.".format(
-                                 message.from_user, bot.get_me(),
-                                 mention=f'<a href="tg://user?id={message.from_user.id}">{full_name}</a>'),
-                             parse_mode="HTML")
-            if os.path.exists("first_message.log"):
+        if message.text in ("/hit", "!hit", "/hit@testidrobot") and message.chat.type != "private":
+            try:
+                sender = message.from_user
+                sender_name = get_full_name(sender)
+
+                target = message.reply_to_message.from_user
+                target_name = get_full_name(target)
+
+                sender_link = f'<a href="tg://user?id={sender.id}">{html.escape(sender_name)}</a>'
+                target_link = f'<a href="tg://user?id={target.id}">{html.escape(target_name)}</a>'
+
+                if sender.id == target.id:
+                    text = f"{sender_link} дав ляпаса самому собі"
+                else:
+                    text = f"{sender_link} дав ляпаса {target_link}"
+
+                add_hit(message.chat.id, sender.id, sender_name)
+                bot.send_message(message.chat.id, text, parse_mode="HTML")
+            except AttributeError:
                 pass
-            elif not os.path.exists("first_message.log"):
-                file = open("first_message.log", "w", encoding="utf-8")
-                file.close()
-            file = open("first_message.log")
-            string = file.read()
-            search_word = str(message.from_user.id)
-            if search_word in string:
-                file.close()
-            else:
-                dtn = datetime.now()
-                userlogfile = open('first_message.log', 'a', encoding="utf-8")
-                print(dtn.strftime("%d-%m-%Y %H:%M:%S"), "ID:", message.from_user.id, "username:",
-                      message.from_user.username, "Name:", full_name, file=userlogfile)
-                userlogfile.close()
-        elif (message.text == "/help" or
-              message.text == "!help" or
-              message.text == "/help@testidrobot"):
-            if message.chat.type != "private":
-                bot.send_message(message.chat.id,
-                                 "Мої команди в чаті:\n"
-                                 "!hit або /hit у відповідь іншому учаснику - дати ляпаса\n"
-                                 "!top або /top - топ чату")
-            else:
-                bot.send_message(message.from_user.id, "Напиши привіт")
-        elif (message.text == "/hit" or
-              message.text == "!hit" or
-              message.text == "/hit@testidrobot"):
-            if message.chat.type != "private":
-                try:
-                    sender = message.from_user
-                    sender_name = get_full_name(sender)
-
-                    target = message.reply_to_message.from_user
-                    target_name = get_full_name(target)
-
-                    sender_link = f'<a href="tg://user?id={sender.id}">{html.escape(sender_name)}</a>'
-                    target_link = f'<a href="tg://user?id={target.id}">{html.escape(target_name)}</a>'
-
-                    if sender.id == target.id:
-                        text = f"{sender_link} дав ляпаса самому собі"
-                    else:
-                        text = f"{sender_link} дав ляпаса {target_link}"
-
-                    add_hit(message.chat.id, sender.id, sender_name)
-                    bot.send_message(message.chat.id, text, parse_mode="HTML")
-                except AttributeError:
-                    pass
-        elif (message.text == "!top" or
-              message.text == "!топ" or
-              message.text == "/top"):
-            if message.chat.type != "private":
-                top = get_top(message.chat.id, 10)
-                my_message = '<b>Топ юзерів:</b>\n'
-                for n, (user_id, user_name, hits) in enumerate(top, start=1):
-                    my_message += (f'{n}. <a href="tg://user?id={user_id}">{html.escape(user_name)}</a>'
-                                   f' — <i>{hits}</i>\n')
-                bot.send_message(message.chat.id, my_message, parse_mode="HTML")
+        elif message.text in ("/top", "!top", "!топ") and message.chat.type != "private":
+            top = get_top(message.chat.id, 10)
+            my_message = '<b>Топ юзерів:</b>\n'
+            for n, (user_id, user_name, hits) in enumerate(top, start=1):
+                my_message += (f'{n}. <a href="tg://user?id={user_id}">{html.escape(user_name)}</a>'
+                               f' — <i>{hits}</i>\n')
+            bot.send_message(message.chat.id, my_message, parse_mode="HTML")
         elif message.text.startswith("/yt") or (
                 message.chat.type == "private"
                 and not message.text.startswith("/")
@@ -665,42 +706,6 @@ def get_text_messages(message, start=None, end=None):
             except BaseException:
                 bot.send_message(message.chat.id, "Введіть /ogg [посилання на відео]")
             bot.delete_message(message.chat.id, wait_msg.message_id)
-        elif (message.text == "H" or
-              message.text == "h" or
-              message.text == "/h"):
-            url = 'https://steamcommunity.com/id/Za_XaP?xml=1'
-            i = BeautifulSoup(requests.get(url).content, "xml").find("hoursOnRecord").text.replace(",", "")
-            bot.send_message(message.chat.id, f"Admin has {i} hours in the last game")
-        elif message.text.startswith("/toadm"):
-            if not message.text.startswith("/toadm "):
-                bot.send_message(message.from_user.id, 'Введіть /toadm текст')
-            else:
-                x = message.text.split(' ', 1)
-                try:
-                    bot.send_message(message.from_user.id, "Повідомлення відправлено адміну бота!")
-                    bot.send_message(ADMIN_ID, "Повідомлення від {mention}:\n\n{msg}".format(
-                        mention=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
-                                f'{message.from_user.last_name}</a>', msg=x[1]), parse_mode="HTML")
-                    bot.forward_message(ADMIN_ID, message.from_user.id, message.message_id)
-                except BaseException:
-                    bot.send_message(message.from_user.id, 'Введіть /toadm текст')
-        elif message.text.startswith("/touser") and message.from_user.id == ADMIN_ID:
-            if not message.text.startswith("/touser "):
-                bot.send_message(message.from_user.id, 'Введіть /touser ID текст')
-            else:
-                x = message.text.split(' ', 2)
-                try:
-                    iduser = int(x[1])
-                    bot.send_message(iduser, "Повідомлення від адміна:\n\n{msg}".format(msg=x[2]), parse_mode="HTML")
-                    bot.send_message(message.from_user.id, "Повідомлення відправлено юзеру!")
-                except BaseException:
-                    bot.send_message(message.from_user.id, 'Введіть /touser ID текст')
-        elif message.text == "/whereadm":
-            markup = types.ReplyKeyboardMarkup(one_time_keyboard=True)
-            button = types.KeyboardButton(text='Відправити розташування', request_location=True)
-            markup.add(button)
-            bot.send_message(message.from_user.id, 'Відправ своє розташування, та я скажу як далеко адмін!',
-                             reply_markup=markup)
         else:
             if message.from_user.id == message.chat.id:
                 try:
