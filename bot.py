@@ -5,6 +5,8 @@ from traceback import format_exc
 from bs4 import BeautifulSoup, Tag
 from telebot import types
 from geopy.distance import geodesic
+from contextlib import closing
+import sqlite3
 import os
 import subprocess
 import requests
@@ -16,6 +18,57 @@ import json
 
 bot = telebot.TeleBot(config.token)
 user_histories = {}
+ADMIN_ID = 550557267
+ADMIN_LINK = f'<a href="tg://user?id={ADMIN_ID}">адміна</a>'
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db")
+
+
+def _connect():
+    return sqlite3.connect(DB_PATH, timeout=10)
+
+
+def init_db():
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            "user_id INTEGER PRIMARY KEY, "
+            "name TEXT NOT NULL, "
+            "hits INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_members ("
+            "chat_id INTEGER NOT NULL, "
+            "user_id INTEGER NOT NULL, "
+            "PRIMARY KEY (chat_id, user_id))"
+        )
+
+
+def add_hit(chat_id, user_id, name):
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, name, hits) VALUES (?, ?, 0)",
+            (user_id, name))
+        conn.execute(
+            "UPDATE users SET name = ?, hits = hits + 1 WHERE user_id = ?",
+            (name, user_id))
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id) VALUES (?, ?)",
+            (chat_id, user_id))
+
+
+def get_top(chat_id, limit=10):
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT u.user_id, u.name, u.hits "
+            "FROM chat_members m JOIN users u ON u.user_id = m.user_id "
+            "WHERE m.chat_id = ? "
+            "ORDER BY u.hits DESC, u.name "
+            "LIMIT ?",
+            (chat_id, limit)).fetchall()
+
+
+init_db()
 
 
 class FileTooLargeError(Exception):
@@ -164,9 +217,9 @@ def generate_thumbnail(video_path, thumb_path):
         return False
 
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-GEMINI_STREAM_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse"
+GEMINI = "gemini-3.5-flash-lite"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI}:generateContent"
+GEMINI_STREAM_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI}:streamGenerateContent?alt=sse"
 TELEGRAM_ALLOWED_TAGS = {"b", "strong", "i", "em", "code", "s", "strike", "del", "u", "ins", "pre", "a"}
 GEMINI_SYSTEM_INSTRUCTION = (
     "Ви — асистент, який працює в Telegram боті, всі повідомлення "
@@ -434,19 +487,23 @@ def format_ai_answer(answer):
     return sanitize_telegram_html(answer)
 
 
+def get_full_name(user):
+    return " ".join(filter(None, (user.first_name, user.last_name)))
+
+
+def log_private(message, action):
+    if message.chat.type != "private":
+        return
+    timestamp = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+    line = f"{timestamp} Юзер {get_full_name(message.from_user)} ID: {message.from_user.id} {action}"
+    with open("bot.log", "a", encoding="utf-8") as logfile:
+        print(line, file=logfile)
+
+
 @bot.message_handler(content_types=['text'])
-def get_text_messages(message, full_name=None, start=None, end=None):
-    if message.chat.type == "private":
-        dtn = datetime.now()
-        botlogfile = open('bot.log', 'a', encoding="utf-8")
-        none = None
-        if message.from_user.last_name is none:
-            full_name = message.from_user.first_name
-        else:
-            full_name = message.from_user.first_name + " " + message.from_user.last_name
-        print(dtn.strftime("%d-%m-%Y %H:%M:%S"), 'Юзер ' + full_name, "ID:", message.from_user.id,
-              'написал: ' + message.text, file=botlogfile)
-        botlogfile.close()
+def get_text_messages(message, start=None, end=None):
+    log_private(message, f"написав: {message.text}")
+    full_name = get_full_name(message.from_user)
     try:
         if message.chat.type == "private" and (
                 message.text == "/start@testidrobot" or
@@ -489,178 +546,40 @@ def get_text_messages(message, full_name=None, start=None, end=None):
         elif (message.text == "/hit" or
               message.text == "!hit" or
               message.text == "/hit@testidrobot"):
-            filec = open("chats.log", 'r+')
-            string = filec.read()
-            filec.close()
-            chat_id = str(message.chat.id)
-            user_id = str(message.from_user.id)
-            string.split(" ")
-            chats = string.split("\n")
-            chats.pop(-1)
-            filec = open("chats.log", "w", encoding="utf-8")
-            chat_notfound = True
-            for chat in chats:
-                if chat.find(chat_id) != -1:
-                    chat_notfound = False
-                    if chat.find(user_id) == -1:
-                        chat = chat + str(user_id) + " "
-                print(chat, file=filec)
-            if chat_notfound:
-                print(chat_id, user_id, "", file=filec)
-            filec.close()
-            fileu = open("users.log", 'r+', encoding="utf-8")
-            string = fileu.read()
-            search_word1 = str(message.from_user.id)
-            string_split = string.split(" ")
-            string_split[-1] = ""
-            if search_word1 in string:
-                n = string_split.index("\n" + str(message.from_user.id))
-                n_first = n + 1
-                name = ""
-                while True:
-                    if "\n" not in string_split[n + 2] and string_split[n + 2] != string_split[-1]:
-                        n += 1
-                        name = name + " " + string_split[n]
-                    else:
-                        num = string_split[n + 1]
-                        nu = n + 1
-                        break
-                n_last = n
-                num = num.replace("'", "")
-                num = int(num) + 1
-                num_new = str(num)
-                string_split.pop(nu)
-                string_split.insert(nu, num_new)
-                tg_name = str(message.from_user.first_name)
-                if message.from_user.last_name is not None:
-                    tg_name = tg_name + " " + str(message.from_user.last_name)
-                elif message.from_user.last_name is None:
-                    tg_name = tg_name
-                if name == tg_name:
-                    pass
-                elif name != tg_name:
-                    i_if = 0
-                    while True:
-                        if i_if <= n_last - n_first:
-                            string_split.pop(n_first)
-                            i_if += 1
-                        else:
-                            break
-                    i_if = 1
-                    i_tg = 0
-                    while True:
-                        if i_if <= len(tg_name.split(" ")):
-                            string_split.insert(n_first, tg_name.split(" ")[i_tg])
-                            i_if += 1
-                            i_tg += 1
-                            n_first += 1
-                        else:
-                            break
-            string_split_update = " ".join(string_split)
-            fileu.truncate(0)
-            fileu.close()
-            fileu = open('users.log', 'a', encoding="utf-8")
-            print(string_split_update, file=fileu)
-            if search_word1 not in string:
-                user_id = message.from_user.id
-                user_fn = message.from_user.first_name
-                if message.from_user.last_name is None:
-                    print(user_id, user_fn, str(1) + " ", file=fileu)
-                elif message.from_user.last_name is not None:
-                    user_ln = message.from_user.last_name
-                    print(user_id, user_fn, user_ln, str(1) + " ", file=fileu)
-            else:
-                pass
-            fileu.close()
             if message.chat.type != "private":
                 try:
-                    if message.from_user.id == message.reply_to_message.from_user.id:
-                        if message.from_user.last_name is not None:
-                            bot.send_message(message.chat.id, "{from_} дав ляпаса самому собі".format(
-                                from_=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
-                                      f'{message.from_user.last_name}</a>'), parse_mode="html")
-                        elif message.from_user.last_name is None:
-                            bot.send_message(message.chat.id, "{from_} дав ляпаса самому собі".format(
-                                from_=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name}'
-                                      f'</a>'), parse_mode="html")
-                        else:
-                            pass
-                    elif (message.from_user.last_name is not None and
-                          message.reply_to_message.from_user.last_name is not None):
-                        bot.send_message(message.chat.id, "{from_} дав ляпаса {to}".format(
-                            from_=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
-                                  f'{message.from_user.last_name}</a>',
-                            to=f'<a href="tg://user?id={message.reply_to_message.from_user.id}">'
-                               f'{message.reply_to_message.from_user.first_name} '
-                               f'{message.reply_to_message.from_user.last_name}</a>'), parse_mode="HTML")
-                    elif (message.reply_to_message.from_user.last_name is None and
-                          message.from_user.last_name is None):
-                        bot.send_message(message.chat.id, "{from_} дав ляпаса {to}".format(
-                            from_=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name}</a>',
-                            to=f'<a href="tg://user?id={message.reply_to_message.from_user.id}">'
-                               f'{message.reply_to_message.from_user.first_name}</a>'), parse_mode="HTML")
-                    elif (message.from_user.last_name is not None and
-                          message.reply_to_message.from_user.last_name is None):
-                        bot.send_message(message.chat.id, "{from_} дав ляпаса {to}".format(
-                            from_=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
-                                  f'{message.from_user.last_name}</a>',
-                            to=f'<a href="tg://user?id={message.reply_to_message.from_user.id}">'
-                               f'{message.reply_to_message.from_user.first_name}</a>'), parse_mode="HTML")
-                    elif (message.from_user.last_name is None and
-                          message.reply_to_message.from_user.last_name is not None):
-                        bot.send_message(message.chat.id, "{from_} дав ляпаса {to}".format(
-                            from_=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name}</a>',
-                            to=f'<a href="tg://user?id={message.reply_to_message.from_user.id}">'
-                               f'{message.reply_to_message.from_user.first_name} '
-                               f'{message.reply_to_message.from_user.last_name}</a>'), parse_mode="HTML")
+                    sender = message.from_user
+                    sender_name = get_full_name(sender)
+
+                    target = message.reply_to_message.from_user
+                    target_name = get_full_name(target)
+
+                    sender_link = f'<a href="tg://user?id={sender.id}">{html.escape(sender_name)}</a>'
+                    target_link = f'<a href="tg://user?id={target.id}">{html.escape(target_name)}</a>'
+
+                    if sender.id == target.id:
+                        text = f"{sender_link} дав ляпаса самому собі"
                     else:
-                        pass
+                        text = f"{sender_link} дав ляпаса {target_link}"
+
+                    add_hit(message.chat.id, sender.id, sender_name)
+                    bot.send_message(message.chat.id, text, parse_mode="HTML")
                 except AttributeError:
                     pass
-            else:
-                pass
         elif (message.text == "!top" or
               message.text == "!топ" or
               message.text == "/top"):
             if message.chat.type != "private":
-                filec = open("chats.log", 'r+', encoding="utf-8")
-                chats_file = filec.read()
-                filec.close()
-                fileu = open("users.log", 'r+', encoding="utf-8")
-                users_file = fileu.read()
-                fileu.close()
-                chat_id = message.chat.id
-                lines = chats_file.split('\n')
-                lines = lines[::-1]
-                chat_users = []
-                for chat_str in lines:
-                    chat = chat_str.split(' ')
-                    if str(chat[0]) == str(chat_id):
-                        chat.pop(0)
-                        chat.pop()
-                        chat_users = chat
-                        break
-                lines = users_file.split('\n')
-                lines = lines[::-1]
-                users_info = []
-                for user_str in lines:
-                    user = user_str.split(' ')
-                    if user[0] in chat_users:
-                        users_info.append([user[0], ' '.join(user[1:-2]), int(user[-2])])
-                top_10 = sorted(users_info, key=lambda par: par[2], reverse=True)[0:10]
-                my_message = '<b>Топ юзерів:</b>' + "\n"
-                n = 1
-                for user in top_10:
-                    user_id = user[0]
-                    user_name = user[1]
-                    my_message += str(n) + ". " + "{uwu}".format(
-                        uwu=f'<a href="tg://user?id={user_id}">{user_name}</a>') + ' — ' + "<i>" + str(
-                        user[2]) + "</i>" + '\n'
-                    n += 1
+                top = get_top(message.chat.id, 10)
+                my_message = '<b>Топ юзерів:</b>\n'
+                for n, (user_id, user_name, hits) in enumerate(top, start=1):
+                    my_message += (f'{n}. <a href="tg://user?id={user_id}">{html.escape(user_name)}</a>'
+                                   f' — <i>{hits}</i>\n')
                 bot.send_message(message.chat.id, my_message, parse_mode="HTML")
-            else:
-                pass
-        elif message.text.startswith("/yt") or ".com" in message.text or "youtu.be" in message.text:
+        elif message.text.startswith("/yt") or (
+                message.chat.type == "private"
+                and not message.text.startswith("/")
+                and (".com" in message.text or "youtu.be" in message.text)):
             if not message.text.startswith("/yt"):
                 message.text = "/yt " + message.text
             try:
@@ -684,7 +603,7 @@ def get_text_messages(message, full_name=None, start=None, end=None):
                     return
                 except RuntimeError as e:
                     bot.send_message(message.chat.id, "Не вдалося завантажити відео")
-                    bot.send_message(550557267, "yt-dlp error:\n" + str(e)[:1000])
+                    bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
                     bot.delete_message(message.chat.id, wait_msg.message_id)
                     return
 
@@ -725,12 +644,12 @@ def get_text_messages(message, full_name=None, start=None, end=None):
                 try:
                     audio_path = download_audio(url, max_bytes=21000000)
                 except FileTooLargeError:
-                    bot.send_message(message.chat.id, "Нажаль, відео важить більше 20 МБ (обмеження телеграму)")
+                    bot.send_message(message.chat.id, "Нажаль, аудіо важить більше 20 МБ (обмеження телеграму)")
                     bot.delete_message(message.chat.id, wait_msg.message_id)
                     return
                 except RuntimeError as e:
                     bot.send_message(message.chat.id, "Не вдалося завантажити аудіо")
-                    bot.send_message(550557267, "yt-dlp error:\n" + str(e)[:1000])
+                    bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
                     bot.delete_message(message.chat.id, wait_msg.message_id)
                     return
 
@@ -765,13 +684,13 @@ def get_text_messages(message, full_name=None, start=None, end=None):
                 x = message.text.split(' ', 1)
                 try:
                     bot.send_message(message.from_user.id, "Повідомлення відправлено адміну бота!")
-                    bot.send_message(550557267, "Повідомлення від {mention}:\n\n{msg}".format(
+                    bot.send_message(ADMIN_ID, "Повідомлення від {mention}:\n\n{msg}".format(
                         mention=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
                                 f'{message.from_user.last_name}</a>', msg=x[1]), parse_mode="HTML")
-                    bot.forward_message(550557267, message.from_user.id, message.message_id)
+                    bot.forward_message(ADMIN_ID, message.from_user.id, message.message_id)
                 except BaseException:
                     bot.send_message(message.from_user.id, 'Введіть /toadm текст')
-        elif message.text.startswith("/touser") and message.from_user.id == 550557267:
+        elif message.text.startswith("/touser") and message.from_user.id == ADMIN_ID:
             if not message.text.startswith("/touser "):
                 bot.send_message(message.from_user.id, 'Введіть /touser ID текст')
             else:
@@ -829,24 +748,14 @@ def get_text_messages(message, full_name=None, start=None, end=None):
     except BaseException:
         bot.send_message(message.chat.id,
                          "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
-                         "Скажіть, яке повідомлення викликало це повідомлення.".format(
-                             '<a href="tg://user?id=550557267">адміна</a>'), parse_mode="HTML")
-        bot.send_message(550557267, "ID: " + str(message.from_user.id) + " Text: " + message.text + "\n" + format_exc())
+                         "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK), parse_mode="HTML")
+        bot.send_message(ADMIN_ID, f"ID: {str(message.from_user.id)} Text: {message.text}\n{format_exc()}")
 
 
 @bot.message_handler(content_types=['location'])
 def get_location_messages(message):
     if message.chat.type == "private":
-        botlogfile = open('bot.log', 'a', encoding="utf-8")
-        dtn = datetime.now()
-        none = None
-        if message.from_user.last_name is none:
-            full_name = message.from_user.first_name
-        else:
-            full_name = message.from_user.first_name + " " + message.from_user.last_name
-        print(dtn.strftime("%d-%m-%Y %H:%M:%S"), 'Юзер ' + full_name, "ID:", message.from_user.id,
-              'прислал точку: ' + str(message.location.latitude), str(message.location.longitude), file=botlogfile)
-        botlogfile.close()
+        log_private(message, f"надіслав точку: {message.location.latitude} {message.location.longitude}")
         try:
             if message.location is not None:
                 adm = (50.05920, 36.28530)
@@ -856,28 +765,16 @@ def get_location_messages(message):
         except BaseException:
             bot.send_message(message.from_user.id,
                              "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
-                             "Скажіть, яке повідомлення викликало це повідомлення.".format(
-                                 '<a href="tg://user?id=550557267">адміна</a>'), parse_mode="HTML")
-            bot.send_message(550557267, "ID: " + str(message.from_user.id) + " LOCATION" + "\n" + format_exc())
+                             "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
+                             parse_mode="HTML")
+            bot.send_message(ADMIN_ID, f"ID: {str(message.from_user.id)} LOCATION\n{format_exc()}")
 
 
 @bot.message_handler(content_types=['audio'])
 def get_audio_messages(message):
     if message.chat.type == "private":
-        botlogfile = open('bot.log', 'a', encoding="utf-8")
-        dtn = datetime.now()
-        none = None
-        if message.audio.file_name is not none:
-            audio_name = str(message.audio.file_name)
-        else:
-            audio_name = "НЕТ НАЗВАНИЯ"
-        if message.from_user.last_name is none:
-            full_name = message.from_user.first_name
-        else:
-            full_name = message.from_user.first_name + " " + message.from_user.last_name
-        print(dtn.strftime("%d-%m-%Y %H:%M:%S"), 'Юзер ' + full_name, "ID:", message.from_user.id,
-              'прислал аудио: ' + audio_name, 'AUDIO ID: ' + str(message.audio.file_id), file=botlogfile)
-        botlogfile.close()
+        audio_name = str(message.audio.file_name or "НЕМАЄ НАЗВИ")
+        log_private(message, f"надіслав аудио: {audio_name} AUDIO ID: {message.audio.file_id}")
         try:
             file_info = bot.get_file(message.audio.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
@@ -885,7 +782,7 @@ def get_audio_messages(message):
                 new_file.write(downloaded_file)
                 new_file.close()
             vfile = open(config.path_to_project + "/testidrobot/a_download/cache.mp3", "rb")
-            if os.path.getsize(config.path_to_project + "/testidrobot/a_download/cache.mp3") < 400000000:
+            if os.path.getsize(config.path_to_project + "/testidrobot/a_download/cache.mp3") < 40000000:
                 input_file = config.path_to_project + '/testidrobot/a_download/cache.mp3'
                 output_file = config.path_to_project + '/testidrobot/a_download/cache.ogg'
                 bitrate = '64k'
@@ -899,17 +796,15 @@ def get_audio_messages(message):
                 os.remove(config.path_to_project + "/testidrobot/a_download/cache.mp3")
                 os.remove(config.path_to_project + "/testidrobot/a_download/cache.ogg")
             else:
-                bot.send_message(message.chat.id, "Нажаль, відео важить більше 50 МБ (обмеження телеграму)")
+                bot.send_message(message.chat.id, "Нажаль, аудіо важить більше 40 МБ (обмеження телеграму)")
                 vfile.close()
                 os.remove(config.path_to_project + "/testidrobot/a_download/cache.mp3")
         except BaseException:
             bot.send_message(message.chat.id,
                              "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
-                             "Скажіть, яке повідомлення викликало це повідомлення.".format(
-                                 '<a href="tg://user?id=550557267">адміна</a>'), parse_mode="HTML")
-            bot.send_message(550557267,
-                             "ID: " + str(
-                                 message.from_user.id) + " File: " + message.audio.file_name + "\n" + format_exc())
+                             "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
+                             parse_mode="HTML")
+            bot.send_message(ADMIN_ID, f"ID: {str(message.from_user.id)} File: {audio_name}\n{format_exc()}")
 
 
-bot.polling(none_stop=True, interval=0)
+bot.infinity_polling(logger_level=None)
