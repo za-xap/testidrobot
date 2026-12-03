@@ -1,5 +1,6 @@
 import config
 import telebot
+from functools import wraps
 from datetime import datetime
 from traceback import format_exc
 from bs4 import BeautifulSoup, Tag
@@ -254,42 +255,6 @@ def _build_gemini_contents(text_list):
     return contents
 
 
-def gemini_generate_content(text_list):
-    payload = {
-        "contents": _build_gemini_contents(text_list),
-        "systemInstruction": {"parts": [{"text": GEMINI_SYSTEM_INSTRUCTION}]},
-        "generationConfig": {
-            "temperature": 1.3,
-            "topP": 0.9,
-            "topK": 40,
-            "candidateCount": 1,
-            "maxOutputTokens": 64000,
-            "thinkingConfig": {
-                "thinkingBudget": -1,
-                "includeThoughts": True
-            }
-        }
-    }
-    headers = {
-        "x-goog-api-key": config.api_key,
-        "Content-Type": "application/json"
-    }
-    r = requests.post(GEMINI_URL, headers=headers, json=payload, timeout=300)
-    r.raise_for_status()
-    data = r.json()
-
-    parts = data["candidates"][0]["content"]["parts"]
-    thoughts = "No thoughts"
-    answer_parts = []
-    for part in parts:
-        if part.get("thought"):
-            thoughts = part.get("text", thoughts)
-        elif "text" in part:
-            answer_parts.append(part["text"])
-    answer = "".join(answer_parts) or "No response"
-    return thoughts, answer
-
-
 def gemini_generate_content_stream(text_list, on_update):
     payload = {
         "contents": _build_gemini_contents(text_list),
@@ -413,14 +378,6 @@ def split_html_for_telegram(html_text, limit=4000):
     return [c for c in chunks if c.strip()]
 
 
-def send_html_smart(chat_id, html_text, limit=4000):
-    for chunk in split_html_for_telegram(html_text, limit):
-        try:
-            bot.send_message(chat_id, chunk, parse_mode="HTML")
-        except telebot.apihelper.ApiTelegramException:
-            bot.send_message(chat_id, re.sub(r'<[^>]+>', '', chunk))
-
-
 def finalize_stream_message(chat_id, message_id, html_text, limit=4000):
     chunks = split_html_for_telegram(html_text, limit)
     if not chunks:
@@ -500,9 +457,59 @@ def log_private(message, action):
         print(line, file=logfile)
 
 
+def safe(func):
+    @wraps(func)
+    def wrapper(message):
+        try:
+            func(message)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+        except Exception:
+            bot.send_message(message.chat.id,
+                             "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
+                             "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
+                             parse_mode="HTML")
+            bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} Text: {message.text}\n{format_exc()}")
+
+    return wrapper
+
+
+def log_updates(messages):
+    try:
+        for m in messages:
+            if m.content_type == "text":
+                log_private(m, f"написав: {m.text}")
+            elif m.content_type == "location":
+                log_private(m, f"надіслав точку: {m.location.latitude} {m.location.longitude}")
+            elif m.content_type == "audio":
+                audio_name = str(m.audio.file_name or "НЕМАЄ НАЗВИ")
+                log_private(m, f"надіслав аудио: {audio_name} AUDIO ID: {m.audio.file_id}")
+    except Exception:
+        print(format_exc())
+
+
+@bot.message_handler(func=lambda m: m.text == "type")
+@safe
+def cmd_type(message):
+    bot.send_message(message.chat.id, message.chat.type)
+
+
+@bot.message_handler(func=lambda m: m.text in ("/time", "time", "/time@testidrobot"))
+@safe
+def cmd_time(message):
+    now = datetime.now()
+    bot.send_message(message.chat.id, "UTC - " + now.strftime("%H:%M:%S"))
+
+
+@bot.message_handler(func=lambda m: m.text in ("/id", "Id", "id", "/id@testidrobot"))
+@safe
+def cmd_id(message):
+    bot.send_message(message.chat.id, "Ваш телеграм ID - <code>{ID}</code>".format(ID=message.from_user.id),
+                     parse_mode="HTML")
+
+
 @bot.message_handler(content_types=['text'])
 def get_text_messages(message, start=None, end=None):
-    log_private(message, f"написав: {message.text}")
     full_name = get_full_name(message.from_user)
     try:
         if message.chat.type == "private" and (
@@ -531,8 +538,6 @@ def get_text_messages(message, start=None, end=None):
                 print(dtn.strftime("%d-%m-%Y %H:%M:%S"), "ID:", message.from_user.id, "username:",
                       message.from_user.username, "Name:", full_name, file=userlogfile)
                 userlogfile.close()
-        elif message.text == "type":
-            bot.send_message(message.chat.id, message.chat.type)
         elif (message.text == "/help" or
               message.text == "!help" or
               message.text == "/help@testidrobot"):
@@ -660,17 +665,6 @@ def get_text_messages(message, start=None, end=None):
             except BaseException:
                 bot.send_message(message.chat.id, "Введіть /ogg [посилання на відео]")
             bot.delete_message(message.chat.id, wait_msg.message_id)
-        elif (message.text == "/time" or
-              message.text == "time" or
-              message.text == "/time@testidrobot"):
-            now = datetime.now()
-            bot.send_message(message.chat.id, "UTC - " + now.strftime("%H:%M:%S"))
-        elif (message.text == "/id" or
-              message.text == "Id" or
-              message.text == "id" or
-              message.text == "/id@testidrobot"):
-            bot.send_message(message.chat.id, "Ваш телеграм ID - <code>{ID}</code>".format(ID=message.from_user.id),
-                             parse_mode="HTML")
         elif (message.text == "H" or
               message.text == "h" or
               message.text == "/h"):
@@ -749,13 +743,12 @@ def get_text_messages(message, start=None, end=None):
         bot.send_message(message.chat.id,
                          "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
                          "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK), parse_mode="HTML")
-        bot.send_message(ADMIN_ID, f"ID: {str(message.from_user.id)} Text: {message.text}\n{format_exc()}")
+        bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} Text: {message.text}\n{format_exc()}")
 
 
 @bot.message_handler(content_types=['location'])
 def get_location_messages(message):
     if message.chat.type == "private":
-        log_private(message, f"надіслав точку: {message.location.latitude} {message.location.longitude}")
         try:
             if message.location is not None:
                 adm = (50.05920, 36.28530)
@@ -767,14 +760,13 @@ def get_location_messages(message):
                              "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
                              "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
                              parse_mode="HTML")
-            bot.send_message(ADMIN_ID, f"ID: {str(message.from_user.id)} LOCATION\n{format_exc()}")
+            bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} LOCATION\n{format_exc()}")
 
 
 @bot.message_handler(content_types=['audio'])
 def get_audio_messages(message):
     if message.chat.type == "private":
         audio_name = str(message.audio.file_name or "НЕМАЄ НАЗВИ")
-        log_private(message, f"надіслав аудио: {audio_name} AUDIO ID: {message.audio.file_id}")
         try:
             file_info = bot.get_file(message.audio.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
@@ -804,7 +796,8 @@ def get_audio_messages(message):
                              "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
                              "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
                              parse_mode="HTML")
-            bot.send_message(ADMIN_ID, f"ID: {str(message.from_user.id)} File: {audio_name}\n{format_exc()}")
+            bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} File: {audio_name}\n{format_exc()}")
 
 
+bot.set_update_listener(log_updates)
 bot.infinity_polling(logger_level=None)
