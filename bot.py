@@ -10,14 +10,16 @@ from contextlib import closing
 import sqlite3
 import os
 import subprocess
+import threading
 import requests
-import uuid
+import tempfile
+import secrets
 import re
 import html
 import time
 import json
 
-bot = telebot.TeleBot(config.token)
+bot = telebot.TeleBot(config.token, num_threads=8)
 user_histories = {}
 ADMIN_ID = 550557267
 ADMIN_LINK = f'<a href="tg://user?id={ADMIN_ID}">адміна</a>'
@@ -76,11 +78,24 @@ class FileTooLargeError(Exception):
     pass
 
 
+DOWNLOAD_SEMAPHORE = threading.Semaphore(3)
+
+
+def limited(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        with DOWNLOAD_SEMAPHORE:
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
+@limited
 def download_video(url, max_bytes=None, start=None, end=None):
-    v_dir = config.path_to_project + "/testidrobot/v_download"
-    req_id = uuid.uuid4().hex
-    output = v_dir + f"/video_{req_id}.%(ext)s"
-    result_path = v_dir + f"/video_{req_id}.mp4"
+    v_dir = tempfile.gettempdir()
+    req_id = secrets.token_hex(8)
+    output = os.path.join(v_dir, f"video_{req_id}.%(ext)s")
+    result_path = os.path.join(v_dir, f"video_{req_id}.mp4")
 
     section_args = []
     if start is not None and end is not None:
@@ -137,11 +152,12 @@ def download_video(url, max_bytes=None, start=None, end=None):
     return result_path
 
 
+@limited
 def download_audio(url, max_bytes=None):
-    a_dir = config.path_to_project + "/testidrobot/a_download"
-    req_id = uuid.uuid4().hex
-    output = a_dir + f"/cache_{req_id}.%(ext)s"
-    result_path = a_dir + f"/cache_{req_id}.opus"
+    a_dir = tempfile.gettempdir()
+    req_id = secrets.token_hex(8)
+    output = os.path.join(a_dir, f"cache_{req_id}.%(ext)s")
+    result_path = os.path.join(a_dir, f"cache_{req_id}.opus")
     cmd = [
         config.ytdlp_bin,
         "-f", "bestaudio",
@@ -281,8 +297,7 @@ def gemini_generate_content_stream(text_list, on_update):
 
     thoughts = ""
     answer = ""
-    finish_reason = None
-    block_reason = None
+    finish_reason = block_reason = None
     with requests.post(GEMINI_STREAM_URL, headers=headers, json=payload, stream=True, timeout=300) as r:
         r.raise_for_status()
         for raw_line in r.iter_lines():
@@ -312,13 +327,6 @@ def gemini_generate_content_stream(text_list, on_update):
                     answer += part["text"]
             on_update(thoughts, answer)
 
-    if not answer:
-        print(
-            f"Gemini returned no final answer: "
-            f"finishReason={finish_reason}, "
-            f"blockReason={block_reason}, "
-            f"thoughts_chars={len(thoughts)}"
-        )
     return thoughts or "No thoughts", answer
 
 
@@ -423,10 +431,11 @@ def _escape_code(text):
 
 def _convert_markdown_remnants(text):
     # **жирний** / __жирний__ -> <b>жирний</b>
-
-    # **жирний** / __жирний__ -> <b>жирний</b>
     text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text, flags=re.DOTALL)
     text = re.sub(r'__(.+?)__', r'<b>\1</b>', text, flags=re.DOTALL)
+
+    # _курсив_ -> <i>курсив</i>
+    text = re.sub(r'(?<!\w)_(?!_)(.+?)(?<!_)_(?!\w)', r'<i>\1</i>', text)
 
     # ~~закреслено~~ -> <s>закреслено</s>
     text = re.sub(r'~~(.+?)~~', r'<s>\1</s>', text, flags=re.DOTALL)
@@ -529,7 +538,7 @@ def log_updates(messages):
                 audio_name = str(m.audio.file_name or "НЕМАЄ НАЗВИ")
                 log_private(m, f"надіслав аудио: {audio_name} AUDIO ID: {m.audio.file_id}")
     except Exception:
-        print(format_exc())
+        pass
 
 
 @bot.message_handler(func=lambda m: m.text == "type")
@@ -558,9 +567,9 @@ def cmd_id(message):
 def cmd_start(message):
     full_name = get_full_name(message.from_user)
     bot.send_message(message.chat.id,
-                     "Привіт, {mention}!\nЯ <b>{1.first_name}</b>, подивись мої команди.".format(
-                         message.from_user, bot.get_me(),
-                         mention=f'<a href="tg://user?id={message.from_user.id}">{full_name}</a>'),
+                     "Привіт, {mention}!\nЯ <b>{bot_name}</b>, подивись мої команди.".format(
+                         bot_name=html.escape(bot.get_me().first_name),
+                         mention=f'<a href="tg://user?id={message.from_user.id}">{html.escape(full_name)}</a>'),
                      parse_mode="HTML")
     if not os.path.exists("first_message.log"):
         open("first_message.log", "w", encoding="utf-8").close()
@@ -587,18 +596,15 @@ def cmd_help(message):
 @bot.message_handler(func=lambda m: m.text.startswith("/toadm"))
 @safe
 def cmd_toadm(message):
-    if not message.text.startswith("/toadm "):
+    text = message.text.split(' ', 1)[1].strip() if message.text.startswith("/toadm ") else ""
+    if not text:
         bot.send_message(message.from_user.id, 'Введіть /toadm текст')
-    else:
-        x = message.text.split(' ', 1)
-        try:
-            bot.send_message(message.from_user.id, "Повідомлення відправлено адміну бота!")
-            bot.send_message(ADMIN_ID, "Повідомлення від {mention}:\n\n{msg}".format(
-                mention=f'<a href="tg://user?id={message.from_user.id}">{message.from_user.first_name} '
-                        f'{message.from_user.last_name}</a>', msg=x[1]), parse_mode="HTML")
-            bot.forward_message(ADMIN_ID, message.from_user.id, message.message_id)
-        except Exception:
-            bot.send_message(message.from_user.id, 'Введіть /toadm текст')
+        return
+    sender = message.from_user
+    sender_link = f'<a href="tg://user?id={sender.id}">{html.escape(get_full_name(sender))}</a>'
+    bot.send_message(ADMIN_ID, f"Повідомлення від {sender_link}:\n\n{html.escape(text)}", parse_mode="HTML")
+    bot.forward_message(ADMIN_ID, sender.id, message.message_id)
+    bot.send_message(sender.id, "Повідомлення відправлено адміну бота!")
 
 
 @bot.message_handler(func=lambda m: m.text.startswith("/touser") and m.from_user.id == ADMIN_ID)
@@ -777,11 +783,10 @@ def cmd_ogg(message):
 @bot.message_handler(content_types=['text'], func=lambda m: m.chat.type == "private")
 @safe
 def cmd_ai(message):
+    placeholder = bot.send_message(message.from_user.id, "💭 Думаю...")
     try:
         history = user_histories.get(message.from_user.id, [])
         contents = history + [message.text.strip()]
-
-        placeholder = bot.send_message(message.from_user.id, "💭 Думаю...")
         state = {"last_edit": 0.0, "last_text": ""}
 
         def on_update(thoughts, answer):
@@ -802,11 +807,10 @@ def cmd_ai(message):
                 pass
 
         thoughts, answer = gemini_generate_content_stream(contents, on_update)
-        has_answer = bool(answer.strip())
+        raw_answer = answer.strip()
+        has_answer = bool(raw_answer)
         if has_answer:
             answer = format_ai_answer(answer)
-        else:
-            answer = "⚠️ Gemini не повернув фінальну відповідь. Спробуйте ще раз."
 
         ai_text = ('<blockquote expandable>' '<b>🧠 Думки моделі:</b>\n\n' + re.sub(
             r'(\A|(?<!\n)\n{3})[ \t]*\*\*(.+?)\*\*[ \t]*(?=\n{2}(?!\n))',
@@ -815,10 +819,11 @@ def cmd_ai(message):
 
         finalize_stream_message(message.chat.id, placeholder.message_id, ai_text)
         if has_answer:
-            user_histories[message.from_user.id] = contents + [ai_text]
+            user_histories[message.from_user.id] = (contents + [raw_answer])[-20:]
     except Exception:
-        bot.send_message(message.chat.id, "Функція ШІ в боті на даний момент недоступна :(")
         bot.send_message(ADMIN_ID, f"Помилка ШІ (ID: {message.from_user.id}): {format_exc()[-3500:]}")
+        bot.edit_message_text("Сталася помилка, спробуйте ще раз :(", message.chat.id,
+                              placeholder.message_id)
 
 
 @bot.message_handler(content_types=['location'])
@@ -843,29 +848,33 @@ def get_audio_messages(message):
     if message.chat.type == "private":
         audio_name = str(message.audio.file_name or "НЕМАЄ НАЗВИ")
         try:
+            temp_dir = tempfile.gettempdir()
+            req_id = secrets.token_hex(8)
+            mp3_path = os.path.join(temp_dir, f"cache_{req_id}.mp3")
+            ogg_path = os.path.join(temp_dir, f"cache_{req_id}.ogg")
             file_info = bot.get_file(message.audio.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
-            with open(config.path_to_project + '/testidrobot/a_download/cache.mp3', 'wb') as new_file:
+            with open(mp3_path, 'wb') as new_file:
                 new_file.write(downloaded_file)
                 new_file.close()
-            vfile = open(config.path_to_project + "/testidrobot/a_download/cache.mp3", "rb")
-            if os.path.getsize(config.path_to_project + "/testidrobot/a_download/cache.mp3") < 40000000:
-                input_file = config.path_to_project + '/testidrobot/a_download/cache.mp3'
-                output_file = config.path_to_project + '/testidrobot/a_download/cache.ogg'
+            vfile = open(mp3_path, "rb")
+            if os.path.getsize(mp3_path) < 40000000:
+                input_file = mp3_path
+                output_file = ogg_path
                 bitrate = '64k'
                 ffmpeg_command = [config.ffmpeg_bin, '-i', input_file, '-c:a', 'libopus', '-b:a', bitrate, '-vn',
                                   output_file]
                 subprocess.run(ffmpeg_command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 vfile.close()
-                voicefile = open(config.path_to_project + "/testidrobot/a_download/cache.ogg", "rb")
+                voicefile = open(ogg_path, "rb")
                 bot.send_voice(message.chat.id, voicefile)
                 voicefile.close()
-                os.remove(config.path_to_project + "/testidrobot/a_download/cache.mp3")
-                os.remove(config.path_to_project + "/testidrobot/a_download/cache.ogg")
+                os.remove(mp3_path)
+                os.remove(ogg_path)
             else:
                 bot.send_message(message.chat.id, "Нажаль, аудіо важить більше 40 МБ (обмеження телеграму)")
                 vfile.close()
-                os.remove(config.path_to_project + "/testidrobot/a_download/cache.mp3")
+                os.remove(mp3_path)
         except BaseException:
             bot.send_message(message.chat.id,
                              "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
