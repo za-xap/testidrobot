@@ -2,11 +2,11 @@
 *.log
 *.lock
 config.py
-/__pycache__
+/__pycache__/
 bot.db
 
 #ignoring PyCharm files on Windows
-/.idea
+/.idea/
 
 #ignoring autorun script 
 *autorun.sh

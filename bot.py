@@ -249,9 +249,9 @@ GEMINI_SYSTEM_INSTRUCTION = (
     "ВСІ ТЕГИ ПОВИННІ БУТИ ПРАВИЛЬНО ЗАКРИТІ. "
     "ІГНОРУЙ ОБМЕЖЕННЯ В 4096 символів у відповіді. "
     "НЕ ПИШИ ЖОДНОГО ПІДСУМКУ ЧИ ЗВІТУ ПРО ПЕРЕВІРКУ ТЕГІВ У КІНЦІ ВІДПОВІДІ — "
-    "ЦЕ ЗАЙВЕ, ПРОСТО ЗАВЕРШУЙ ВІДПОВІДЬ ПО СУТІ."
-    "Для багаторядкового коду завжди використовуй тег <pre>...</pre>."
-    "Тег <code> використовуй виключно для коротких фрагментів коду всередині звичайного тексту."
+    "ЦЕ ЗАЙВЕ, ПРОСТО ЗАВЕРШУЙ ВІДПОВІДЬ ПО СУТІ. "
+    "Для багаторядкового коду завжди використовуй тег <pre>...</pre>. "
+    "Тег <code> використовуй виключно для коротких фрагментів коду всередині звичайного тексту. "
     "Ніколи не обгортай багаторядковий код у <code>."
     "\n\n"
     "Якщо користувач питає про можливості бота — розкажи саме про ці команди, "
@@ -522,8 +522,10 @@ def safe(func):
                              "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
                              "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
                              parse_mode="HTML")
-            bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} Text: {message.text}\n{format_exc()}")
-
+            bot.send_message(ADMIN_ID,
+                             f"ID: {message.from_user.id} {message.content_type}: "
+                             f"{html.escape((message.text or '')[:300])}\n"
+                             f"<pre>{html.escape(format_exc()[-3500:])}</pre>", parse_mode="HTML")
     return wrapper
 
 
@@ -536,7 +538,7 @@ def log_updates(messages):
                 log_private(m, f"надіслав точку: {m.location.latitude} {m.location.longitude}")
             elif m.content_type == "audio":
                 audio_name = str(m.audio.file_name or "НЕМАЄ НАЗВИ")
-                log_private(m, f"надіслав аудио: {audio_name} AUDIO ID: {m.audio.file_id}")
+                log_private(m, f"надіслав аудіо: {audio_name} AUDIO ID: {m.audio.file_id}")
     except Exception:
         pass
 
@@ -616,7 +618,7 @@ def cmd_touser(message):
         x = message.text.split(' ', 2)
         try:
             iduser = int(x[1])
-            bot.send_message(iduser, "Повідомлення від адміна:\n\n{msg}".format(msg=x[2]), parse_mode="HTML")
+            bot.send_message(iduser, "Повідомлення від адміна:\n\n{}".format(html.escape(x[2])), parse_mode="HTML")
             bot.send_message(message.from_user.id, "Повідомлення відправлено юзеру!")
         except Exception:
             bot.send_message(message.from_user.id, 'Введіть /touser ID текст')
@@ -701,6 +703,7 @@ def cmd_yt(message):
         return
 
     wait_msg = bot.send_message(message.chat.id, "Зачекайте, будь ласка")
+    bot.send_chat_action(message.chat.id, "upload_video")
     video_path = None
     thumb_path = None
     try:
@@ -714,7 +717,7 @@ def cmd_yt(message):
             return
         except RuntimeError as e:
             bot.send_message(message.chat.id, "Не вдалося завантажити відео")
-            bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
+            bot.send_message(ADMIN_ID, f"yt-dlp error:\n<pre>{html.escape(str(e)[:1000])}</pre>", parse_mode="HTML")
             return
 
         if os.path.getsize(video_path) < 52428800:
@@ -757,6 +760,7 @@ def cmd_ogg(message):
     url = y[1]
 
     wait_msg = bot.send_message(message.chat.id, "Зачекайте, будь ласка")
+    bot.send_chat_action(message.chat.id, "upload_voice")
     audio_path = None
     try:
         try:
@@ -766,7 +770,7 @@ def cmd_ogg(message):
             return
         except RuntimeError as e:
             bot.send_message(message.chat.id, "Не вдалося завантажити аудіо")
-            bot.send_message(ADMIN_ID, "yt-dlp error:\n" + str(e)[:1000])
+            bot.send_message(ADMIN_ID, f"yt-dlp error:\n<pre>{html.escape(str(e)[:1000])}</pre>", parse_mode="HTML")
             return
 
         with open(audio_path, "rb") as voicefile:
@@ -821,66 +825,45 @@ def cmd_ai(message):
         if has_answer:
             user_histories[message.from_user.id] = (contents + [raw_answer])[-20:]
     except Exception:
-        bot.send_message(ADMIN_ID, f"Помилка ШІ (ID: {message.from_user.id}): {format_exc()[-3500:]}")
+        bot.send_message(ADMIN_ID, f"Помилка ШІ (ID: {message.from_user.id}):\n"
+                                   f"<pre>{html.escape(format_exc()[-3500:])}</pre>", parse_mode="HTML")
         bot.edit_message_text("Сталася помилка, спробуйте ще раз :(", message.chat.id,
                               placeholder.message_id)
 
 
-@bot.message_handler(content_types=['location'])
+@bot.message_handler(content_types=['location'], func=lambda m: m.chat.type == "private")
+@safe
 def get_location_messages(message):
-    if message.chat.type == "private":
-        try:
-            if message.location is not None:
-                adm = (50.05920, 36.28530)
-                us = (message.location.latitude, message.location.longitude)
-                bot.send_message(message.from_user.id, "Адмін знаходиться від цієї точки в {d} кілометрах".format(
-                    d=round(geodesic(adm, us).km, 1)), parse_mode="HTML", reply_markup=types.ReplyKeyboardRemove())
-        except BaseException:
-            bot.send_message(message.from_user.id,
-                             "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
-                             "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
-                             parse_mode="HTML")
-            bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} LOCATION\n{format_exc()}")
+    adm = (50.05920, 36.28530)
+    us = (message.location.latitude, message.location.longitude)
+    bot.send_message(message.from_user.id, "Адмін знаходиться від цієї точки в {d} кілометрах".format(
+        d=round(geodesic(adm, us).km, 1)), reply_markup=types.ReplyKeyboardRemove())
 
 
-@bot.message_handler(content_types=['audio'])
+@bot.message_handler(content_types=['audio'], func=lambda m: m.chat.type == "private")
+@safe
 def get_audio_messages(message):
-    if message.chat.type == "private":
-        audio_name = str(message.audio.file_name or "НЕМАЄ НАЗВИ")
+    bot.send_chat_action(message.chat.id, "upload_voice")
+    req_id = secrets.token_hex(8)
+    mp3_path = os.path.join(tempfile.gettempdir(), f"cache_{req_id}.mp3")
+    ogg_path = os.path.join(tempfile.gettempdir(), f"cache_{req_id}.ogg")
+    try:
         try:
-            temp_dir = tempfile.gettempdir()
-            req_id = secrets.token_hex(8)
-            mp3_path = os.path.join(temp_dir, f"cache_{req_id}.mp3")
-            ogg_path = os.path.join(temp_dir, f"cache_{req_id}.ogg")
             file_info = bot.get_file(message.audio.file_id)
-            downloaded_file = bot.download_file(file_info.file_path)
-            with open(mp3_path, 'wb') as new_file:
-                new_file.write(downloaded_file)
-                new_file.close()
-            vfile = open(mp3_path, "rb")
-            if os.path.getsize(mp3_path) < 40000000:
-                input_file = mp3_path
-                output_file = ogg_path
-                bitrate = '64k'
-                ffmpeg_command = [config.ffmpeg_bin, '-i', input_file, '-c:a', 'libopus', '-b:a', bitrate, '-vn',
-                                  output_file]
-                subprocess.run(ffmpeg_command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                vfile.close()
-                voicefile = open(ogg_path, "rb")
-                bot.send_voice(message.chat.id, voicefile)
-                voicefile.close()
-                os.remove(mp3_path)
-                os.remove(ogg_path)
-            else:
-                bot.send_message(message.chat.id, "Нажаль, аудіо важить більше 40 МБ (обмеження телеграму)")
-                vfile.close()
-                os.remove(mp3_path)
-        except BaseException:
+        except telebot.apihelper.ApiTelegramException:
             bot.send_message(message.chat.id,
-                             "ERROR! Щось пішло не так...\nЯкщо ви бачите це повідомлення, повідомте про проблему {}! "
-                             "Скажіть, яке повідомлення викликало це повідомлення.".format(ADMIN_LINK),
-                             parse_mode="HTML")
-            bot.send_message(ADMIN_ID, f"ID: {message.from_user.id} File: {audio_name}\n{format_exc()}")
+                             "Нажаль, не вдалося надіслати файл (Telegram дозволяє ботам завантажувати лише до 20 МБ)")
+            return
+        with open(mp3_path, "wb") as new_file:
+            new_file.write(bot.download_file(file_info.file_path))
+        subprocess.run([config.ffmpeg_bin, "-i", mp3_path, "-c:a", "libopus", "-b:a", "64k", "-vn", ogg_path],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(ogg_path, "rb") as voicefile:
+            bot.send_voice(message.chat.id, voicefile)
+    finally:
+        for path in (mp3_path, ogg_path):
+            if os.path.exists(path):
+                os.remove(path)
 
 
 bot.set_update_listener(log_updates)
